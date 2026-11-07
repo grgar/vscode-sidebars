@@ -1,0 +1,103 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # workflow_dispatch only: create and push the tag via `make release`.
+  # Tags pushed with GITHUB_TOKEN never trigger workflows, so the release job
+  # below runs in this same workflow run instead of via the tag push event.
+  tag:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # version is computed from git describe
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - id: release
+        run: |
+          make release
+          echo "tag=$(git describe --exact-match)" >>"$GITHUB_OUTPUT"
+
+  release:
+    needs: tag
+    if: ${{ !cancelled() && (github.event_name == 'push' || needs.tag.result == 'success') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # Lets `vsce publish --oidc` request a token to authenticate with the
+      # Marketplace via a trusted publishing policy, instead of a stored PAT.
+      id-token: write
+    env:
+      TAG: ${{ needs.tag.outputs.tag || github.ref_name }}
+      # Only whether the Open VSX token is set, for the step's `if`: a step's own env and the
+      # secrets context aren't available there. The tokens (GH_TOKEN and the publish tokens) are
+      # set only on the steps that use them, so install scripts, tests and packaging never see them.
+      HAS_OVSX_PAT: ${{ secrets.OVSX_PAT != '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.tag.outputs.tag || github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false # nothing here pushes, and later steps shouldn't be able to read the token
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      # npm 12 doesn't run dependency install scripts unless approved, matching local
+      # development; Node 22 ships npm 10, which runs them all.
+      - run: npm install -g npm@12
+      - run: npm ci
+      # The release (draft or published) for this tag must already exist: its body is the
+      # changelog entry for this version. Never generate notes; fail before anything is published.
+      - name: Read release notes from existing GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Listing (unlike `gh release view`) includes drafts, which the token can see with contents: write.
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq '.[] | select(.tag_name == env.TAG) | @json' | head -n1)
+          if [ -z "$release" ]; then
+            echo "::error::No GitHub release (draft or published) exists for $TAG. Create one first, with the notes to use as the changelog."
+            exit 1
+          fi
+          jq -r '.body // ""' <<<"$release" >"$RUNNER_TEMP/notes.md"
+      # CHANGELOG.md is never committed; it ships only inside the .vsix,
+      # where the Marketplace renders it as the extension's changelog tab.
+      - name: Generate CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "# Changelog"
+            echo
+            echo "## $TAG"
+            echo
+            cat "$RUNNER_TEMP/notes.md"
+            echo
+            gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+              --jq '.[] | select((.draft | not) and .tag_name != env.TAG) | "## \(.tag_name)\n\n\(.body)\n"'
+          } >CHANGELOG.md
+      - name: Package
+        run: npx vsce package "${TAG#v}" --no-git-tag-version --no-update-package-json
+      - name: Publish to Visual Studio Marketplace
+        run: npx vsce publish --oidc -i *.vsix
+      - name: Publish to Open VSX
+        if: env.HAS_OVSX_PAT == 'true'
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: npx ovsx publish *.vsix
+      - name: Attach .vsix to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" *.vsix --clobber
